@@ -232,8 +232,8 @@ const store = {
 const idb = {
   _db: null,
   open(){ return this._db || (this._db = new Promise((res, rej) => {
-    const r = indexedDB.open("mamusique", 2);
-    r.onupgradeneeded = () => { for (const s of ["kv", "covers"]) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s); };
+    const r = indexedDB.open("mamusique", 3);
+    r.onupgradeneeded = () => { for (const s of ["kv", "covers", "tags"]) if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s); };
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   })); },
   async get(k, s = "kv"){ const db = await this.open(); return new Promise((res, rej) => { const r = db.transaction(s).objectStore(s).get(k); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
@@ -257,25 +257,42 @@ function sniffMime(d, m){
   if (d[0] === 0x89 && d[1] === 0x50) return "image/png";
   return /png/i.test(m) ? "image/png" : "image/jpeg";
 }
-function parseId3Picture(buf){
+function decodeText(f, enc){
+  let d;
+  if (enc === 0) d = new TextDecoder("latin1").decode(f);
+  else if (enc === 1){                                   // UTF-16 avec BOM
+    const le = !(f[0] === 0xfe && f[1] === 0xff);
+    d = new TextDecoder(le ? "utf-16le" : "utf-16be").decode(f[0] === 0xff || f[0] === 0xfe ? f.subarray(2) : f);
+  }
+  else if (enc === 2) d = new TextDecoder("utf-16be").decode(f);
+  else d = new TextDecoder("utf-8").decode(f);
+  // v2.4 : plusieurs valeurs séparées par \0 ; on retire aussi les BOM résiduels
+  return d.replace(/﻿/g, "").split("\u0000").map(x => x.trim()).filter(Boolean).join(", ");
+}
+const TEXT_FRAMES = { TIT2:"title", TT2:"title", TPE1:"artist", TP1:"artist", TPE2:"albumArtist", TP2:"albumArtist",
+  TALB:"album", TAL:"album", TRCK:"track", TRK:"track", TPOS:"disc", TPA:"disc", TYER:"year", TYE:"year", TDRC:"year", TCON:"genre", TCO:"genre" };
+// Lit un tag ID3v2 (même tronqué) → { tags:{title,artist,...}, pic:{type,mime,data}|null }
+function parseId3(buf){
   if (buf.length < 10 || buf[0] !== 0x49 || buf[1] !== 0x44 || buf[2] !== 0x33) return null;   // "ID3"
   const ver = buf[3], flags = buf[5];
   let end = Math.min(buf.length, 10 + syncsafe(buf, 6));
   let b = buf.subarray(0, end), p = 10;
   if (ver < 4 && (flags & 0x80)) { b = unsync(b); end = b.length; }           // désynchronisation globale (v2.2/2.3)
   if (ver >= 3 && (flags & 0x40)) p += ver === 4 ? syncsafe(b, p) : be32(b, p) + 4;   // en-tête étendu
-  const pics = [];
+  const pics = [], tags = {};
   while (p + (ver === 2 ? 6 : 10) <= end){
     if (b[p] === 0) break;                                                  // remplissage
     let id, size, hdr, fflags = 0;
     if (ver === 2){ id = String.fromCharCode(b[p], b[p+1], b[p+2]); size = (b[p+3] << 16) | (b[p+4] << 8) | b[p+5]; hdr = 6; }
     else { id = String.fromCharCode(b[p], b[p+1], b[p+2], b[p+3]); size = ver === 4 ? syncsafe(b, p+4) : be32(b, p+4); fflags = b[p+9]; hdr = 10; }
     const s = p + hdr, e = s + size;
-    if (size <= 0 || e > end + 1) { if (id === "APIC" || id === "PIC") { /* tag tronqué */ } break; }
-    if (id === "APIC" || id === "PIC"){
-      let f = b.subarray(s, Math.min(e, end));
-      if (ver === 4 && (fflags & 0x02)) f = unsync(f);                       // désynchronisation par frame (v2.4)
-      if (ver === 4 && (fflags & 0x01)) f = f.subarray(4);                   // indicateur de longueur
+    if (size <= 0 || e > end) break;                                        // frame tronquée : on s'arrête
+    let f = b.subarray(s, e);
+    if (ver === 4 && (fflags & 0x02)) f = unsync(f);                         // désynchronisation par frame (v2.4)
+    if (ver === 4 && (fflags & 0x01)) f = f.subarray(4);                     // indicateur de longueur
+    const key = TEXT_FRAMES[id];
+    if (key && f.length > 1 && !tags[key]) { const v = decodeText(f.subarray(1), f[0]); if (v) tags[key] = v; }
+    else if (id === "APIC" || id === "PIC"){
       const enc = f[0]; let i = 1, mime;
       if (id === "PIC"){ mime = "image/" + String.fromCharCode(f[1], f[2], f[3]).toLowerCase().replace("jpg", "jpeg"); i = 4; }
       else { const j = endOfString(f, i, 0); mime = new TextDecoder("latin1").decode(f.subarray(i, j - 1)); i = j; }
@@ -285,10 +302,12 @@ function parseId3Picture(buf){
     }
     p = e;
   }
-  if (!pics.length) return null;
-  return pics.find(x => x.type === 3) || pics[0];                            // 3 = couverture (recto)
+  return { tags, pic: pics.length ? (pics.find(x => x.type === 3) || pics[0]) : null };   // 3 = couverture (recto)
 }
-async function readId3Picture(url){
+const parseId3Picture = buf => { const r = parseId3(buf); return r ? r.pic : null; };
+
+// Télécharge seulement le début du fichier (le tag), jusqu'à `limit` octets, puis coupe.
+async function readId3Head(url, limit){
   const ctrl = new AbortController();
   let buf = new Uint8Array(0), need = 10, sized = false;
   try{
@@ -300,13 +319,22 @@ async function readId3Picture(url){
       const n = new Uint8Array(buf.length + value.length); n.set(buf); n.set(value, buf.length); buf = n;
       if (!sized && buf.length >= 10){
         sized = true;
-        if (buf[0] !== 0x49 || buf[1] !== 0x44 || buf[2] !== 0x33) return null;
-        need = Math.min(TAG_MAX, 10 + syncsafe(buf, 6) + 10);
+        if (buf[0] !== 0x49 || buf[1] !== 0x44 || buf[2] !== 0x33) return null;   // pas de tag ID3v2
+        need = Math.min(limit, 10 + syncsafe(buf, 6) + 10);
       }
     }
   }catch(e){ if (e.name !== "AbortError") return null; }
   finally{ ctrl.abort(); }
-  return parseId3Picture(buf);
+  return buf;
+}
+async function readId3Picture(url){ const b = await readId3Head(url, TAG_MAX); return b ? parseId3Picture(b) : null; }
+async function readId3Tags(url){
+  const b = await readId3Head(url, 512 * 1024);   // les textes sont presque toujours avant la pochette
+  const r = b && parseId3(b);
+  if (!r) return null;
+  const t = r.tags, num = v => parseInt(String(v || "").split("/")[0], 10) || 0;
+  return { title: t.title, artist: t.artist, albumArtist: t.albumArtist, album: t.album,
+           track: num(t.track), disc: num(t.disc), year: num(String(t.year || "").slice(0, 4)), genre: t.genre };
 }
 async function shrinkImage(blob, max = 600){
   try{
@@ -345,7 +373,7 @@ const thumbLimit = limiter(6);
 
 const realApi = {
   async children(id){
-    const sel = "$select=id,name,folder,file,audio&$top=200";
+    const sel = "$top=200";   // sans $select : OneDrive inclut le lien de téléchargement et le cTag
     return graphAll(id ? `/me/drive/items/${id}/children?${sel}` : `/me/drive/root/children?${sel}`);
   },
   async musicFolder(){
@@ -353,6 +381,7 @@ const realApi = {
     catch{ return null; }
   },
   async streamUrl(id){ return (await graph(`/me/drive/items/${id}`))["@microsoft.graph.downloadUrl"]; },
+  async readTags(it){ return readId3Tags(it["@microsoft.graph.downloadUrl"] || await streamUrl({ id: it.id })); },
   async embeddedCover(id){ const p = await readId3Picture(await streamUrl({ id })); return p ? new Blob([p.data], { type: p.mime }) : null; },
   thumb(id){
     return thumbLimit(async () => {
@@ -399,6 +428,7 @@ const demoApi = (() => {
     async children(id){ await wait(20); return (nodes[id || "root"] || []).slice(); },
     async musicFolder(){ return { id: "f-musique", name: "Musique" }; },
     async streamUrl(){ return ""; },
+    async readTags(){ return null; },
     async embeddedCover(id){ return tagArt[id] != null ? fetch(svg(tagArt[id])).then(r => r.blob()) : null; },
     async thumb(id){ return art[id] != null ? svg(art[id]) : null; }
   };
@@ -413,29 +443,36 @@ let indexing = false;
 
 function isAudio(it){ return it.file && (AUDIO_EXT.test(it.name) || (it.file.mimeType || "").startsWith("audio/")); }
 
-function toTrack(it, folder){
-  const a = it.audio || {};
+// Fusionne : infos OneDrive → tag ID3 lu dans le fichier → structure des dossiers (Artiste/Album/piste.mp3)
+function toTrack(it, folder, id3){
+  const a = it.audio || {}, g = id3 || {};
+  const pick = (...v) => v.find(x => x != null && x !== "" && x !== 0);
+  const fromName = it.name.replace(AUDIO_EXT, "").replace(/^\d+[\s.\-_]+/, "");
+  const nameTrack = parseInt((it.name.match(/^(\d{1,3})[\s.\-_]/) || [])[1], 10) || 0;
+  const artist = pick(a.artist, g.artist, a.albumArtist, g.albumArtist, folder.parentName, "Artiste inconnu");
   return { id: it.id, name: it.name,
-    title: a.title || it.name.replace(AUDIO_EXT, "").replace(/^\d+[\s.\-_]+/, ""),
-    artist: a.artist || a.albumArtist || "Artiste inconnu",
-    albumArtist: a.albumArtist || a.artist || "Artiste inconnu",
-    album: a.album || folder.name || "Album inconnu",
-    track: a.track || 0, disc: a.disc || 1, year: a.year || 0, duration: (a.duration || 0) / 1000,
-    folderId: folder.id };
+    title: pick(a.title, g.title, fromName),
+    artist,
+    albumArtist: pick(a.albumArtist, g.albumArtist, a.artist, g.artist, folder.parentName, "Artiste inconnu"),
+    album: pick(a.album, g.album, folder.name, "Album inconnu"),
+    track: pick(a.track, g.track, nameTrack) || 0, disc: pick(a.disc, g.disc) || 1,
+    year: pick(a.year, g.year) || 0, genre: pick(a.genre, g.genre) || "",
+    duration: (a.duration || 0) / 1000, folderId: folder.id };
 }
 
 async function indexLibrary(root, onProgress){
-  const tracks = [], covers = {}, queue = [root];
+  const files = [], covers = {}, queue = [root];
+  // 1) parcours des dossiers
   async function doFolder(f){
     const kids = await api.children(f.id);
     const imgs = [];
     for (const it of kids){
-      if (it.folder) queue.push({ id: it.id, name: it.name });
-      else if (isAudio(it)) tracks.push(toTrack(it, f));
+      if (it.folder) queue.push({ id: it.id, name: it.name, parentName: f.id === root.id ? null : f.name });
+      else if (isAudio(it)) files.push({ it, f });
       else if (it.file && IMG_EXT.test(it.name)) imgs.push(it);
     }
     if (imgs.length) covers[f.id] = (imgs.find(i => /^(cover|folder|front|album|pochette)/i.test(i.name)) || imgs[0]).id;
-    onProgress && onProgress(tracks.length);
+    onProgress && onProgress(`${files.length} titres trouvés…`);
   }
   await new Promise((resolve, reject) => {
     let active = 0;
@@ -445,6 +482,25 @@ async function indexLibrary(root, onProgress){
     };
     pump();
   });
+  // 2) lecture des tags ID3 (seulement si OneDrive ne fournit pas artiste + album) ; résultat mis en cache par version de fichier
+  let done = 0, read = 0;
+  const lim = limiter(6);
+  const tracks = await Promise.all(files.map(({ it, f }) => lim(async () => {
+    let id3 = null;
+    const a = it.audio || {};
+    if (!(a.artist && a.album) && /\.mp3$/i.test(it.name)){
+      const ver = it.cTag || it.eTag || it.lastModifiedDateTime || String(it.size || "");
+      const cached = await idb.get(it.id, "tags").catch(() => null);
+      if (cached && cached.ver === ver) id3 = cached.tags;
+      else {
+        try{ id3 = await api.readTags(it); read++; }catch{ id3 = null; }
+        idb.set(it.id, { ver, tags: id3 }, "tags").catch(() => {});
+      }
+    }
+    done++;
+    if (done % 5 === 0 || done === files.length) onProgress && onProgress(`Lecture des tags : ${done} / ${files.length}`);
+    return toTrack(it, f, id3);
+  })));
   return { tracks, covers };
 }
 
@@ -480,9 +536,8 @@ async function runIndex(root){
   if (indexing) return;
   indexing = true; setErr(""); go({ v: "indexing", root }, true);
   try{
-    const data = await indexLibrary(root, n => { const el = $("idxCount"); if (el) el.textContent = n + " titres trouvés…"; });
+    const data = await indexLibrary(root, msg => { const el = $("idxCount"); if (el) el.textContent = msg; });
     libMeta = { rootId: root.id, rootName: root.name, date: Date.now(), count: data.tracks.length };
-    await idb.clear("covers").catch(() => {}); coverUrl.clear();
     await idb.set(DEMO ? "demoLib" : "lib", { data, meta: libMeta });
     lib = buildLibrary(data);
     indexing = false; updateStat(); go({ v: "albums" }, true);
@@ -573,7 +628,7 @@ async function renderNoLib(C){
 
 function vIndexing(C, view){
   setTitle("Indexation");
-  C.innerHTML = `<div class="empty"><p style="font-size:18px;color:var(--txt)">Lecture de « ${esc(view.root.name)} »…</p><p id="idxCount">0 titres trouvés…</p><div class="progress"><div></div></div><p style="font-size:14px">Quelques minutes pour une grosse bibliothèque. À faire une seule fois (puis à chaque ajout d'albums).</p></div>`;
+  C.innerHTML = `<div class="empty"><p style="font-size:18px;color:var(--txt)">Lecture de « ${esc(view.root.name)} »…</p><p id="idxCount">Parcours des dossiers…</p><div class="progress"><div></div></div><p style="font-size:14px">La première fois, l'app lit les tags de chaque MP3 : compte quelques minutes pour une grosse bibliothèque. Les réindexations suivantes ne relisent que les fichiers nouveaux ou modifiés.</p></div>`;
 }
 
 function albumTiles(albums, sub){
@@ -699,11 +754,13 @@ function vSettings(C){
   C.innerHTML = `<div class="settings" style="max-width:640px">
     <div class="line"><div><div>Dossier bibliothèque</div><div class="mut" style="font-size:14px">${esc(libMeta ? libMeta.rootName : "Aucun")}</div></div><button class="btn" id="chg">Changer</button></div>
     <div class="line"><div><div>Dernière indexation</div><div class="mut" style="font-size:14px">${d}${libMeta ? " · " + libMeta.count + " titres" : ""}</div></div>${libMeta ? `<button class="btn acc" id="reix">Réindexer</button>` : ""}</div>
+    ${libMeta ? `<div class="line"><div><div>Tout relire</div><div class="mut" style="font-size:14px">Vide le cache des tags et des pochettes, puis réindexe (utile après avoir corrigé des tags).</div></div><button class="btn" id="full">Tout relire</button></div>` : ""}
     <div class="line"><div><div>Compte Microsoft</div><div class="mut" style="font-size:14px">${esc(DEMO ? "Mode démonstration" : (account && account.username) || "")}</div></div><button class="btn" id="out">Déconnexion</button></div>
     <div class="line"><div><div>Confidentialité</div><div class="mut" style="font-size:14px">Accès en lecture seule (Files.Read). Aucune donnée ne quitte l'iPad, à part vers Microsoft.</div></div></div>
   </div>`;
   $("chg").onclick = () => go({ v: "folders" }, true);
   if (libMeta) $("reix").onclick = () => runIndex({ id: libMeta.rootId, name: libMeta.rootName });
+  if (libMeta) $("full").onclick = async () => { await idb.clear("tags").catch(() => {}); await idb.clear("covers").catch(() => {}); coverUrl.clear(); runIndex({ id: libMeta.rootId, name: libMeta.rootName }); };
   $("out").onclick = () => { if (DEMO || !confirm("Se déconnecter ?")) return; audio.pause(); pca.logoutRedirect({ account, postLogoutRedirectUri: REDIRECT }); };
 }
 
