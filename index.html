@@ -400,15 +400,21 @@ async function readId3Tags(url, fileSize){
            track: num(t.track), disc: num(t.disc), year: num(String(t.year || "").slice(0, 4)), genre: t.genre,
            duration: Math.round(duration) };
 }
-async function shrinkImage(blob, max = 600){
+// Réduit une image à `max` px de côté. Une image déjà assez petite est gardée telle quelle (pas de recompression).
+async function shrinkImage(blob, max, quality = 0.9){
   try{
     const u = URL.createObjectURL(blob), img = new Image(); img.src = u; await img.decode();
-    const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-    const c = document.createElement("canvas"); c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
-    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(u);
-    return await new Promise(r => c.toBlob(b => r(b || blob), "image/jpeg", 0.85));
+    const w = img.naturalWidth, h = img.naturalHeight;
+    if (Math.max(w, h) <= max && /jpe?g|png|webp/i.test(blob.type)){ URL.revokeObjectURL(u); return blob; }
+    const k = Math.min(1, max / Math.max(w, h));
+    const c = document.createElement("canvas"); c.width = Math.round(w * k); c.height = Math.round(h * k);
+    const ctx = c.getContext("2d"); ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(u);
+    return await new Promise(r => c.toBlob(b => r(b || blob), "image/jpeg", quality));
   }catch{ return blob; }
 }
+// Deux tailles : « s » pour les grilles et listes (léger en mémoire), « l » pour la fiche album et la lecture en cours
+async function coverSizes(blob){ return { s: await shrinkImage(blob, 480, 0.88), l: await shrinkImage(blob, 1400, 0.93) }; }
 
 /* ================= Accès OneDrive (Microsoft Graph) ================= */
 let pca, account;
@@ -450,10 +456,18 @@ const realApi = {
     if (u){ try{ return await readId3Tags(u, it.size); }catch(e){ if (![401, 403, 404, 410].includes(e.status)) throw e; } }   // lien expiré → on en redemande un
     return readId3Tags(await streamUrl({ id: it.id }, true), it.size);
   },
+  async imageBlob(id){                                   // image du dossier, en taille originale
+    const res = await politeFetch(await streamUrl({ id }));
+    if (!res.ok) throw new Error("Erreur OneDrive " + res.status);
+    return res.blob();
+  },
   async embeddedCover(id){ const p = await readId3Picture(await streamUrl({ id })); return p ? new Blob([p.data], { type: p.mime }) : null; },
   thumb(id){
     return thumbLimit(async () => {
-      try{ const j = await graph(`/me/drive/items/${id}/thumbnails`); const t = (j.value || [])[0]; return t ? (t.large || t.medium || {}).url || null : null; }
+      try{
+        const j = await graph(`/me/drive/items/${id}/thumbnails`); const t = (j.value || [])[0];
+        const l = t && (t.large || t.medium || {}).url; return l ? { s: (t.medium || t.large).url, l } : null;
+      }
       catch{ return null; }
     });
   }
@@ -498,7 +512,8 @@ const demoApi = (() => {
     async streamUrl(){ return ""; },
     async readTags(){ return null; },
     async embeddedCover(id){ return tagArt[id] != null ? fetch(svg(tagArt[id])).then(r => r.blob()) : null; },
-    async thumb(id){ return art[id] != null ? svg(art[id]) : null; }
+    async thumb(id){ return art[id] != null ? { s: svg(art[id]), l: svg(art[id]) } : null; },
+    async imageBlob(id){ return art[id] != null ? fetch(svg(art[id])).then(r => r.blob()) : null; }
   };
 })();
 
@@ -620,30 +635,34 @@ function coverHTML(al, cls = ""){
   const h = hue(al.key);
   return `<div class="cover ${cls}" data-album="${esc(al.key)}" style="background-color:hsl(${h},45%,35%);background-image:linear-gradient(135deg,hsl(${h},55%,45%),hsl(${(h+50)%360},60%,25%))"><span>${esc(initials(al.title))}</span></div>`;
 }
+// Résultat : { s, l } (URL petite et grande) ou null
 async function resolveCover(al){
   if (coverUrl.has(al.key)) return coverUrl.get(al.key);
   const p = (async () => {
     const c = al.cover || { imgs: [], tracks: [] };
+    for (const id of c.imgs){ const u = await cachedCover("img3:" + id, () => api.imageBlob(id)); if (u) return u; }
     for (const id of c.imgs){ const u = await api.thumb(id); if (u) return u; }
-    for (const id of c.tracks){ const u = await tagCover(id); if (u) return u; }
+    for (const id of c.tracks){ const u = await cachedCover("tag3:" + id, () => api.embeddedCover(id)); if (u) return u; }
     for (const id of c.tracks){ const u = await api.thumb(id); if (u) return u; }
     return null;
   })();
   coverUrl.set(al.key, p);
   const u = await p; coverUrl.set(al.key, u); return u;
 }
-const tagLimit = limiter(2);
-async function tagCover(trackId){
-  let blob = await idb.get(trackId, "covers").catch(() => undefined);   // false = déjà cherché, rien trouvé
-  if (blob === undefined){
-    blob = await tagLimit(async () => { try{ const b = await api.embeddedCover(trackId); return b ? await shrinkImage(b) : false; }catch{ return undefined; } });
-    if (blob !== undefined) idb.set(trackId, blob, "covers").catch(() => {});
+const coverLimit = limiter(2);
+// Pochette téléchargée une fois, réduite en 2 tailles et gardée sur l'iPad (false = déjà cherché, rien trouvé)
+async function cachedCover(key, getBlob){
+  let v = await idb.get(key, "covers").catch(() => undefined);
+  if (v === undefined){
+    v = await coverLimit(async () => { try{ const b = await getBlob(); return b ? await coverSizes(b) : false; }catch{ return undefined; } });
+    if (v !== undefined) idb.set(key, v, "covers").catch(() => {});
   }
-  return blob ? URL.createObjectURL(blob) : null;
+  return v ? { s: URL.createObjectURL(v.s), l: URL.createObjectURL(v.l) } : null;
 }
 function paintCover(el, al){
   if (!al) return;
-  Promise.resolve(resolveCover(al)).then(u => { if (u){ el.style.backgroundImage = `url("${u}")`; el.classList.add("img"); } });
+  const big = !!el.closest(".hero");
+  Promise.resolve(resolveCover(al)).then(u => { if (u){ el.style.backgroundImage = `url("${big ? u.l : u.s}")`; el.classList.add("img"); } });
 }
 const albumByKey = () => { const m = new Map(); lib && lib.albums.forEach(a => m.set(a.key, a)); return m; };
 let albumIndex = new Map();
@@ -949,7 +968,10 @@ function setCoverEl(el, al){
   el.style.backgroundImage = `linear-gradient(135deg,hsl(${h},55%,45%),hsl(${(h+50)%360},60%,25%))`;
   el.querySelector("span").textContent = initials(al.title);
   Promise.resolve(resolveCover(al)).then(u => {
-    if (u && el.dataset.album === al.key){ el.style.backgroundImage = `url("${u}")`; el.classList.add("img"); if (el.id === "nowCover") $("nowBg").style.backgroundImage = `url("${u}")`; }
+    if (u && el.dataset.album === al.key){
+      el.style.backgroundImage = `url("${el.id === "nowCover" ? u.l : u.s}")`; el.classList.add("img");
+      if (el.id === "nowCover") $("nowBg").style.backgroundImage = `url("${u.s}")`;
+    }
   });
 }
 function showNowPlaying(t){
@@ -963,7 +985,7 @@ function showNowPlaying(t){
   if ("mediaSession" in navigator){
     const meta = u => { navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist, album: al.title,
       artwork: [{ src: u || new URL("icon-512.png", location.href).href, sizes: "512x512" }] }); };
-    meta(null); Promise.resolve(resolveCover(al)).then(u => { if (u && cur() === t && !u.startsWith("data:")) meta(u); });
+    meta(null); Promise.resolve(resolveCover(al)).then(u => { if (u && cur() === t && !u.l.startsWith("data:")) meta(u.l); });
   }
 }
 function markPlaying(){
