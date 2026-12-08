@@ -306,13 +306,35 @@ function parseId3(buf){
 }
 const parseId3Picture = buf => { const r = parseId3(buf); return r ? r.pic : null; };
 
+/* ---- Limitation de débit OneDrive (429 / 503) ----
+   Quand OneDrive demande de ralentir, TOUTES les requêtes attendent le délai demandé, puis reprennent. */
+let throttleUntil = 0;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function throttleGate(){ while (Date.now() < throttleUntil) await sleep(throttleUntil - Date.now() + 50); }
+function noteThrottle(res, attempt){
+  const ra = parseInt(res.headers.get("Retry-After"), 10);
+  const wait = ra > 0 ? ra * 1000 : Math.min(60000, 4000 * 2 ** attempt);
+  throttleUntil = Math.max(throttleUntil, Date.now() + wait);
+  const el = document.getElementById("idxThrottle");
+  if (el) el.textContent = `OneDrive demande de ralentir : pause de ${Math.ceil(wait / 1000)} s, puis reprise automatique.`;
+}
+async function politeFetch(url, opts = {}){
+  for (let attempt = 0; ; attempt++){
+    await throttleGate();
+    const res = await fetch(url, opts);
+    if ((res.status === 429 || res.status === 503) && attempt < 8){ noteThrottle(res, attempt); continue; }
+    return res;
+  }
+}
+
 // Télécharge seulement le début du fichier (le tag), jusqu'à `limit` octets, puis coupe.
 async function readId3Head(url, limit){
   const ctrl = new AbortController();
   let buf = new Uint8Array(0), need = 10, sized = false;
   try{
-    const res = await fetch(url, { signal: ctrl.signal });
-    if (!res.ok || !res.body) return null;
+    const res = await politeFetch(url, { signal: ctrl.signal });
+    if (!res.ok){ const e = new Error("Erreur OneDrive " + res.status); e.status = res.status; throw e; }
+    if (!res.body) return null;
     const reader = res.body.getReader();
     while (buf.length < need){
       const { value, done } = await reader.read(); if (done) break;
@@ -323,8 +345,7 @@ async function readId3Head(url, limit){
         need = Math.min(limit, 10 + syncsafe(buf, 6) + 10);
       }
     }
-  }catch(e){ if (e.name !== "AbortError") return null; }
-  finally{ ctrl.abort(); }
+  }finally{ ctrl.abort(); }
   return buf;
 }
 async function readId3Picture(url){ const b = await readId3Head(url, TAG_MAX); return b ? parseId3Picture(b) : null; }
@@ -354,7 +375,7 @@ async function token(){
   catch(e){ if (e instanceof msal.InteractionRequiredAuthError) await pca.acquireTokenRedirect({ scopes: SCOPES, account }); throw e; }
 }
 async function graph(url){
-  const r = await fetch(url.startsWith("http") ? url : GRAPH + url, { headers: { Authorization: "Bearer " + await token() } });
+  const r = await politeFetch(url.startsWith("http") ? url : GRAPH + url, { headers: { Authorization: "Bearer " + await token() } });
   if (!r.ok) { const e = new Error("Erreur OneDrive " + r.status); e.status = r.status; throw e; }
   return r.json();
 }
@@ -381,7 +402,11 @@ const realApi = {
     catch{ return null; }
   },
   async streamUrl(id){ return (await graph(`/me/drive/items/${id}`))["@microsoft.graph.downloadUrl"]; },
-  async readTags(it){ return readId3Tags(it["@microsoft.graph.downloadUrl"] || await streamUrl({ id: it.id })); },
+  async readTags(it){
+    const u = it["@microsoft.graph.downloadUrl"];
+    if (u){ try{ return await readId3Tags(u); }catch(e){ if (![401, 403, 404, 410].includes(e.status)) throw e; } }   // lien expiré → on en redemande un
+    return readId3Tags(await streamUrl({ id: it.id }, true));
+  },
   async embeddedCover(id){ const p = await readId3Picture(await streamUrl({ id })); return p ? new Blob([p.data], { type: p.mime }) : null; },
   thumb(id){
     return thumbLimit(async () => {
@@ -484,7 +509,7 @@ async function indexLibrary(root, onProgress){
   });
   // 2) lecture des tags ID3 (seulement si OneDrive ne fournit pas artiste + album) ; résultat mis en cache par version de fichier
   let done = 0, read = 0;
-  const lim = limiter(6);
+  const lim = limiter(3);
   const tracks = await Promise.all(files.map(({ it, f }) => lim(async () => {
     let id3 = null;
     const a = it.audio || {};
@@ -493,8 +518,8 @@ async function indexLibrary(root, onProgress){
       const cached = await idb.get(it.id, "tags").catch(() => null);
       if (cached && cached.ver === ver) id3 = cached.tags;
       else {
-        try{ id3 = await api.readTags(it); read++; }catch{ id3 = null; }
-        idb.set(it.id, { ver, tags: id3 }, "tags").catch(() => {});
+        try{ id3 = await api.readTags(it); read++; idb.set(it.id, { ver, tags: id3 }, "tags").catch(() => {}); }
+        catch{ id3 = null; }   // échec réseau : pas mis en cache, sera relu à la prochaine indexation
       }
     }
     done++;
@@ -628,7 +653,7 @@ async function renderNoLib(C){
 
 function vIndexing(C, view){
   setTitle("Indexation");
-  C.innerHTML = `<div class="empty"><p style="font-size:18px;color:var(--txt)">Lecture de « ${esc(view.root.name)} »…</p><p id="idxCount">Parcours des dossiers…</p><div class="progress"><div></div></div><p style="font-size:14px">La première fois, l'app lit les tags de chaque MP3 : compte quelques minutes pour une grosse bibliothèque. Les réindexations suivantes ne relisent que les fichiers nouveaux ou modifiés.</p></div>`;
+  C.innerHTML = `<div class="empty"><p style="font-size:18px;color:var(--txt)">Lecture de « ${esc(view.root.name)} »…</p><p id="idxCount">Parcours des dossiers…</p><p id="idxThrottle" style="color:#ffc93c;font-size:14px"></p><div class="progress"><div></div></div><p style="font-size:14px">La première fois, l'app lit les tags de chaque MP3 : compte quelques minutes pour une grosse bibliothèque. Les réindexations suivantes ne relisent que les fichiers nouveaux ou modifiés.</p></div>`;
 }
 
 function albumTiles(albums, sub){
