@@ -327,10 +327,11 @@ async function politeFetch(url, opts = {}){
   }
 }
 
-// Télécharge seulement le début du fichier (le tag), jusqu'à `limit` octets, puis coupe.
-async function readId3Head(url, limit){
+// Télécharge seulement le début du fichier : le tag ID3 (jusqu'à `limit` octets) + `extra` octets après
+// (assez pour lire le 1er en-tête audio MPEG), puis coupe. Retourne { buf, tagLen }.
+async function readHead(url, limit, extra = 0){
   const ctrl = new AbortController();
-  let buf = new Uint8Array(0), need = 10, sized = false;
+  let buf = new Uint8Array(0), need = 10, sized = false, tagLen = 0;
   try{
     const res = await politeFetch(url, { signal: ctrl.signal });
     if (!res.ok){ const e = new Error("Erreur OneDrive " + res.status); e.status = res.status; throw e; }
@@ -341,21 +342,63 @@ async function readId3Head(url, limit){
       const n = new Uint8Array(buf.length + value.length); n.set(buf); n.set(value, buf.length); buf = n;
       if (!sized && buf.length >= 10){
         sized = true;
-        if (buf[0] !== 0x49 || buf[1] !== 0x44 || buf[2] !== 0x33) return null;   // pas de tag ID3v2
-        need = Math.min(limit, 10 + syncsafe(buf, 6) + 10);
+        if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33){                 // "ID3"
+          tagLen = 10 + syncsafe(buf, 6) + (buf[5] & 0x10 ? 10 : 0);
+          need = Math.min(limit, tagLen) + extra;
+        } else need = extra;
       }
     }
   }finally{ ctrl.abort(); }
-  return buf;
+  return { buf, tagLen };
 }
-async function readId3Picture(url){ const b = await readId3Head(url, TAG_MAX); return b ? parseId3Picture(b) : null; }
-async function readId3Tags(url){
-  const b = await readId3Head(url, 512 * 1024);   // les textes sont presque toujours avant la pochette
-  const r = b && parseId3(b);
-  if (!r) return null;
-  const t = r.tags, num = v => parseInt(String(v || "").split("/")[0], 10) || 0;
+
+/* Durée d'un MP3 à partir du 1er en-tête audio :
+   en-tête Xing/Info/VBRI (nombre exact de trames) sinon débit constant × taille du fichier. */
+const MP3_BR = {
+  "1-1": [0,32,64,96,128,160,192,224,256,288,320,352,384,416,448],
+  "1-2": [0,32,48,56,64,80,96,112,128,160,192,224,256,320,384],
+  "1-3": [0,32,40,48,56,64,80,96,112,128,160,192,224,256,320],
+  "2-1": [0,32,48,56,64,80,96,112,128,144,160,176,192,224,256],
+  "2-2": [0,8,16,24,32,40,48,56,64,80,96,112,128,144,160]
+};
+const MP3_SR = { 3: [44100,48000,32000], 2: [22050,24000,16000], 0: [11025,12000,8000] };
+function mp3Header(b, i){
+  if (i + 4 > b.length || b[i] !== 0xff || (b[i+1] & 0xe0) !== 0xe0) return null;
+  const ver = (b[i+1] >> 3) & 3, layer = 4 - ((b[i+1] >> 1) & 3), bri = b[i+2] >> 4, sri = (b[i+2] >> 2) & 3;
+  if (ver === 1 || layer === 4 || bri === 0 || bri === 15 || sri === 3) return null;
+  const v1 = ver === 3;
+  const br = MP3_BR[(v1 ? "1-" : "2-") + (v1 ? layer : Math.min(layer, 2))][bri];
+  const sr = MP3_SR[ver][sri], pad = (b[i+2] >> 1) & 1, mono = (b[i+3] >> 6) === 3;
+  const spf = layer === 1 ? 384 : (layer === 3 && !v1) ? 576 : 1152;
+  const len = layer === 1 ? (Math.floor(12 * br * 1000 / sr) + pad) * 4 : Math.floor(spf / 8 * br * 1000 / sr) + pad;
+  return { v1, layer, br, sr, spf, len, mono };
+}
+function mp3Duration(b, start, fileSize){
+  for (let i = start; i < Math.min(b.length - 4, start + 64 * 1024); i++){
+    const h = mp3Header(b, i);
+    if (!h || h.len < 24) continue;
+    if (i + h.len + 4 <= b.length && !mp3Header(b, i + h.len)) continue;      // la trame suivante doit aussi être valide
+    const side = h.layer === 3 ? (h.v1 ? (h.mono ? 17 : 32) : (h.mono ? 9 : 17)) : 0;
+    const x = i + 4 + side, tag = String.fromCharCode(...b.subarray(x, x + 4));
+    if ((tag === "Xing" || tag === "Info") && x + 12 <= b.length && (be32(b, x + 4) & 1)) return be32(b, x + 8) * h.spf / h.sr;
+    const vb = i + 36;
+    if (String.fromCharCode(...b.subarray(vb, vb + 4)) === "VBRI" && vb + 18 <= b.length) return be32(b, vb + 14) * h.spf / h.sr;
+    return fileSize ? (fileSize - i) * 8 / (h.br * 1000) : 0;                 // débit constant
+  }
+  return 0;
+}
+
+async function readId3Picture(url){ const h = await readHead(url, TAG_MAX); return h && h.tagLen ? parseId3Picture(h.buf) : null; }
+// Tags texte + durée (la durée n'est calculable que si le tag fait moins de 512 Ko)
+async function readId3Tags(url, fileSize){
+  const h = await readHead(url, 512 * 1024, 8 * 1024);
+  if (!h) return null;
+  const r = h.tagLen ? parseId3(h.buf) : null;
+  const t = (r && r.tags) || {}, num = v => parseInt(String(v || "").split("/")[0], 10) || 0;
+  const duration = h.tagLen <= 512 * 1024 ? mp3Duration(h.buf, h.tagLen, fileSize) : 0;
   return { title: t.title, artist: t.artist, albumArtist: t.albumArtist, album: t.album,
-           track: num(t.track), disc: num(t.disc), year: num(String(t.year || "").slice(0, 4)), genre: t.genre };
+           track: num(t.track), disc: num(t.disc), year: num(String(t.year || "").slice(0, 4)), genre: t.genre,
+           duration: Math.round(duration) };
 }
 async function shrinkImage(blob, max = 600){
   try{
@@ -404,8 +447,8 @@ const realApi = {
   async streamUrl(id){ return (await graph(`/me/drive/items/${id}`))["@microsoft.graph.downloadUrl"]; },
   async readTags(it){
     const u = it["@microsoft.graph.downloadUrl"];
-    if (u){ try{ return await readId3Tags(u); }catch(e){ if (![401, 403, 404, 410].includes(e.status)) throw e; } }   // lien expiré → on en redemande un
-    return readId3Tags(await streamUrl({ id: it.id }, true));
+    if (u){ try{ return await readId3Tags(u, it.size); }catch(e){ if (![401, 403, 404, 410].includes(e.status)) throw e; } }   // lien expiré → on en redemande un
+    return readId3Tags(await streamUrl({ id: it.id }, true), it.size);
   },
   async embeddedCover(id){ const p = await readId3Picture(await streamUrl({ id })); return p ? new Blob([p.data], { type: p.mime }) : null; },
   thumb(id){
@@ -482,7 +525,7 @@ function toTrack(it, folder, id3){
     album: pick(a.album, g.album, folder.name, "Album inconnu"),
     track: pick(a.track, g.track, nameTrack) || 0, disc: pick(a.disc, g.disc) || 1,
     year: pick(a.year, g.year) || 0, genre: pick(a.genre, g.genre) || "",
-    duration: (a.duration || 0) / 1000, folderId: folder.id };
+    duration: (a.duration || 0) / 1000 || g.duration || 0, folderId: folder.id };
 }
 
 async function indexLibrary(root, onProgress){
@@ -513,12 +556,12 @@ async function indexLibrary(root, onProgress){
   const tracks = await Promise.all(files.map(({ it, f }) => lim(async () => {
     let id3 = null;
     const a = it.audio || {};
-    if (!(a.artist && a.album) && /\.mp3$/i.test(it.name)){
+    if (!(a.artist && a.album && a.duration) && /\.mp3$/i.test(it.name)){
       const ver = it.cTag || it.eTag || it.lastModifiedDateTime || String(it.size || "");
       const cached = await idb.get(it.id, "tags").catch(() => null);
-      if (cached && cached.ver === ver) id3 = cached.tags;
+      if (cached && cached.ver === ver && cached.v === 2) id3 = cached.tags;   // v2 = avec durée
       else {
-        try{ id3 = await api.readTags(it); read++; idb.set(it.id, { ver, tags: id3 }, "tags").catch(() => {}); }
+        try{ id3 = await api.readTags(it); read++; idb.set(it.id, { ver, v: 2, tags: id3 }, "tags").catch(() => {}); }
         catch{ id3 = null; }   // échec réseau : pas mis en cache, sera relu à la prochaine indexation
       }
     }
@@ -699,7 +742,7 @@ function vAlbum(C, view){
   const al = lib.albums.find(a => a.key === view.key); if (!al) return vAlbums(C);
   setTitle("");
   C.innerHTML = `<div class="hero">${coverHTML(al)}<div><div class="k">Album</div><h3>${esc(al.title)}</h3><button class="a" id="toArtist">${esc(al.artist)}</button>
-    <div class="x">${[al.year || "", al.tracks.length + " titres", Math.round(al.duration / 60) + " min"].filter(Boolean).join(" · ")}</div>
+    <div class="x">${[al.year || "", al.tracks.length + " titres", (al.duration ? Math.round(al.duration / 60) + " min" : "")].filter(Boolean).join(" · ")}</div>
     <div class="b"><button class="btn acc" id="pa">▶ Lire</button><button class="btn" id="ps">🔀 Aléatoire</button></div></div></div>` + trackRows(al.tracks, "album");
   bindTracks(C, al.tracks);
   $("pa").onclick = () => startQueue(al.tracks, 0, false);
