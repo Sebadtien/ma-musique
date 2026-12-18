@@ -96,7 +96,7 @@
   #pInfo .cover span{font-size:16px}
   #pInfo .meta{min-width:0;flex:1}
   #vuMini{width:96px;height:38px;flex:none;margin-left:6px}
-  #vuBig{width:min(100%,52vh);height:80px;align-self:center;display:block}
+  #vuBig{width:min(100%,46vh);height:72px;align-self:center;display:block;flex:none}
   #pInfo .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #pInfo .s{font-size:14px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .ctl{display:flex;align-items:center;gap:8px;justify-content:center}
@@ -115,7 +115,7 @@
   #now::before{content:"";position:absolute;inset:0;background:#0b0e17aa;z-index:-1}
   #nowClose{position:absolute;top:calc(14px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:60px;height:6px;border-radius:3px;background:#ffffff55}
   #nowL{display:flex;flex-direction:column;justify-content:center;gap:18px;min-width:0}
-  #nowL .cover{width:min(100%,52vh);border-radius:14px;box-shadow:0 20px 60px #000a;align-self:center}
+  #nowL .cover{width:min(100%,46vh);flex:none;border-radius:14px;box-shadow:0 20px 60px #000a;align-self:center}
   #nowL .cover span{font-size:64px}
   #nowL .t{font-size:26px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #nowL .s{font-size:18px;color:#c3c8d8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -845,14 +845,19 @@ function vSettings(C){
     <div class="line"><div><div>Dossier bibliothèque</div><div class="mut" style="font-size:14px">${esc(libMeta ? libMeta.rootName : "Aucun")}</div></div><button class="btn" id="chg">Changer</button></div>
     <div class="line"><div><div>Dernière indexation</div><div class="mut" style="font-size:14px">${d}${libMeta ? " · " + libMeta.count + " titres" : ""}</div></div>${libMeta ? `<button class="btn acc" id="reix">Réindexer</button>` : ""}</div>
     ${libMeta ? `<div class="line"><div><div>Tout relire</div><div class="mut" style="font-size:14px">Vide le cache des tags et des pochettes, puis réindexe (utile après avoir corrigé des tags).</div></div><button class="btn" id="full">Tout relire</button></div>` : ""}
-    <div class="line"><div><div>Vumètre</div><div class="mut" style="font-size:14px">Barres de niveau dans la barre de lecture et l'écran « En cours de lecture ». Si la musique se coupe écran verrouillé, désactive-le.</div></div><button class="btn ${VU.on ? "acc" : ""}" id="vuT">${VU.on ? "Activé" : "Désactivé"}</button></div>
+    <div class="line"><div><div>Vumètre</div><div class="mut" style="font-size:14px">Barres de niveau dans la barre de lecture et l'écran « En cours de lecture ». Télécharge une 2e fois chaque morceau pour l'analyser (pas de coupure du son).</div></div><button class="btn ${VU.on ? "acc" : ""}" id="vuT">${VU.on ? "Activé" : "Désactivé"}</button></div>
     <div class="line"><div><div>Compte Microsoft</div><div class="mut" style="font-size:14px">${esc(DEMO ? "Mode démonstration" : (account && account.username) || "")}</div></div><button class="btn" id="out">Déconnexion</button></div>
     <div class="line"><div><div>Confidentialité</div><div class="mut" style="font-size:14px">Accès en lecture seule (Files.Read). Aucune donnée ne quitte l'iPad, à part vers Microsoft.</div></div></div>
   </div>`;
   $("chg").onclick = () => go({ v: "folders" }, true);
   if (libMeta) $("reix").onclick = () => runIndex({ id: libMeta.rootId, name: libMeta.rootName });
   if (libMeta) $("full").onclick = async () => { await idb.clear("tags").catch(() => {}); await idb.clear("covers").catch(() => {}); coverUrl.clear(); runIndex({ id: libMeta.rootId, name: libMeta.rootName }); };
-  $("vuT").onclick = () => { store.set("vu", !VU.on); if (!queue.length || confirm("L'app va redémarrer pour appliquer le réglage (la lecture s'arrête). Continuer ?")) location.reload(); else store.set("vu", VU.on); };
+  $("vuT").onclick = () => {
+    VU.on = !VU.on; store.set("vu", VU.on);
+    document.querySelectorAll(".vu").forEach(c => c.classList.toggle("hidden", !VU.on));
+    if (VU.on && cur()) vuAnalyse(cur()); else { VU.job++; VU.frames = null; }
+    vSettings($("content"));
+  };
   $("out").onclick = () => { if (DEMO || !confirm("Se déconnecter ?")) return; audio.pause(); pca.logoutRedirect({ account, postLogoutRedirectUri: REDIRECT }); };
 }
 
@@ -895,7 +900,6 @@ function shuffleOrder(n, first){
   return [first, ...o];
 }
 function startQueue(tracks, idx, forceShuffle){
-  vuInit();
   if (forceShuffle){ shuffle = true; store.set("shuffle", true); }
   queue = tracks.slice();
   order = shuffle ? shuffleOrder(queue.length, idx) : [...queue.keys()];
@@ -914,7 +918,7 @@ async function playCurrent(fresh){
   $("player").classList.remove("hidden");
   showNowPlaying(t);
   if (DEMO){ demoClock.d = t.duration; demoClock.t = Math.min(83, t.duration / 3); demoClock.playing = true; updatePlay(); updateSeek(); return; }
-  try{ audio.src = await streamUrl(t, fresh); await audio.play(); retried = false; }
+  try{ audio.src = await streamUrl(t, fresh); await audio.play(); retried = false; vuAnalyse(t); }
   catch(e){ if (e.name !== "AbortError") setErr("Lecture impossible : " + e.message); }
   prefetchNext();
 }
@@ -932,7 +936,6 @@ function prev(){
   playCurrent();
 }
 function togglePlay(){
-  vuInit();
   if (!queue.length) return;
   if (DEMO){ demoClock.playing = !demoClock.playing; updatePlay(); return; }
   audio.paused ? audio.play() : audio.pause();
@@ -945,38 +948,78 @@ function toggleShuffle(){
 function cycleRepeat(){ repeat = repeat === "off" ? "all" : repeat === "all" ? "one" : "off"; store.set("repeat", repeat); updateModes(); }
 
 audio.addEventListener("ended", () => next(true));
-audio.addEventListener("error", () => {
-  if (!retried && queue.length && audio.src){ retried = true; playCurrent(true); return; }
-  if (VU.on && audio.crossOrigin && queue.length){        // OneDrive refuse l'analyse du son → on coupe le vumètre
-    store.set("vu", false); setErr("Le vumètre n'est pas compatible avec ce fichier : il a été désactivé. Redémarrage…");
-    setTimeout(() => location.reload(), 1800);
-  }
-});
+audio.addEventListener("error", () => { if (!retried && queue.length && audio.src){ retried = true; playCurrent(true); } });
 audio.addEventListener("play", updatePlay);
 audio.addEventListener("pause", updatePlay);
 audio.addEventListener("timeupdate", updateSeek);
 audio.addEventListener("loadedmetadata", updateSeek);
 /* ================= Vumètre =================
-   Analyse du son en direct (Web Audio). Barres segmentées vert → jaune → rouge + repère de crête. */
-const VU = { on: store.get("vu", true), ctx: null, an: null, data: null, failed: false, levels: [], peaks: [], peakHold: [] };
-if (VU.on && !DEMO) audio.crossOrigin = "anonymous";   // nécessaire pour analyser un son venant de OneDrive
+   La musique n'est JAMAIS routée par Web Audio (sur iPad, ça coupe le son et la lecture écran verrouillé).
+   On télécharge une copie du morceau, on la décode hors ligne, on calcule le niveau de 32 bandes
+   30 fois par seconde, puis on affiche ces niveaux en suivant la position de lecture. */
+const VU = { on: store.get("vu", true), frames: null, nf: 0, trackId: null, job: 0, FPS: 30, NB: 32, levels: {}, peaks: {}, peakHold: {} };
 
-function vuInit(){                                     // appelé lors d'un appui (iOS exige un geste de l'utilisateur)
-  if (!VU.on || DEMO || VU.ctx || VU.failed) return;
-  try{
-    const AC = window.AudioContext || window.webkitAudioContext;
-    VU.ctx = new AC();
-    const src = VU.ctx.createMediaElementSource(audio);
-    VU.an = VU.ctx.createAnalyser(); VU.an.fftSize = 512; VU.an.smoothingTimeConstant = 0.6;
-    src.connect(VU.an); VU.an.connect(VU.ctx.destination);
-    VU.data = new Uint8Array(VU.an.frequencyBinCount);
-  }catch(e){ console.warn("Vumètre indisponible", e); VU.failed = true; }
+function fftPrep(N){
+  const rev = new Uint32Array(N), bits = Math.log2(N);
+  for (let i = 0; i < N; i++){ let r = 0; for (let b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b); rev[i] = r; }
+  const cos = new Float64Array(N / 2), sin = new Float64Array(N / 2);
+  for (let i = 0; i < N / 2; i++){ cos[i] = Math.cos(2 * Math.PI * i / N); sin[i] = -Math.sin(2 * Math.PI * i / N); }
+  const win = new Float64Array(N); for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (N - 1));
+  return { N, rev, cos, sin, win };
 }
-function vuResume(){ if (VU.ctx && VU.ctx.state !== "running") VU.ctx.resume().catch(() => {}); }
-audio.addEventListener("play", vuResume);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) vuResume(); });
+function fft(F, re, im){
+  const { N, rev, cos, sin } = F;
+  for (let i = 0; i < N; i++){ const j = rev[i]; if (j > i){ let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+  for (let size = 2; size <= N; size <<= 1){
+    const half = size >> 1, step = N / size;
+    for (let i = 0; i < N; i += size) for (let j = 0, k = 0; j < half; j++, k += step){
+      const a = i + j, b = a + half, tr = re[b] * cos[k] - im[b] * sin[k], ti = re[b] * sin[k] + im[b] * cos[k];
+      re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+    }
+  }
+}
+async function computeLevels(ab, job){
+  const sr = ab.sampleRate, N = 1024, F = fftPrep(N), hop = sr / VU.FPS, NB = VU.NB;
+  const chs = []; for (let c = 0; c < ab.numberOfChannels; c++) chs.push(ab.getChannelData(c));
+  const len = ab.length, nf = Math.max(1, Math.floor((len - N) / hop) + 1);
+  // bornes des bandes : 40 Hz → 10 kHz, échelle logarithmique
+  const edges = []; for (let i = 0; i <= NB; i++) edges.push(Math.max(1, Math.round(40 * Math.pow(10000 / 40, i / NB) / (sr / N))));
+  const db = new Float32Array(nf * NB), re = new Float64Array(N), im = new Float64Array(N);
+  for (let f = 0; f < nf; f++){
+    const o = Math.floor(f * hop);
+    for (let i = 0; i < N; i++){ let v = 0; for (const ch of chs) v += ch[o + i] || 0; re[i] = v / chs.length * F.win[i]; im[i] = 0; }
+    fft(F, re, im);
+    for (let b = 0; b < NB; b++){
+      let e = 0; const lo = edges[b], hi = Math.max(lo + 1, edges[b + 1]);
+      for (let k = lo; k < hi && k < N / 2; k++){ const m = re[k] * re[k] + im[k] * im[k]; if (m > e) e = m; }
+      db[f * NB + b] = 10 * Math.log10(e + 1e-12);
+    }
+    if (f % 400 === 399){ await sleep(0); if (job !== VU.job) return null; }   // on laisse respirer l'interface
+  }
+  // normalisation : le niveau « fort » du morceau (99e centile) atteint le rouge
+  const sample = Float32Array.from(db.filter((_, i) => i % 7 === 0)).sort();
+  const ref = sample[Math.floor(sample.length * 0.99)] || 0, range = 45;
+  const out = new Uint8Array(nf * NB);
+  for (let i = 0; i < db.length; i++) out[i] = Math.max(0, Math.min(255, Math.round((db[i] - (ref - range)) / range * 0.95 * 255)));
+  return { frames: out, nf };
+}
+async function vuAnalyse(t){
+  const job = ++VU.job; VU.frames = null; VU.trackId = t.id;
+  if (!VU.on || DEMO) return;
+  try{
+    const res = await politeFetch(await streamUrl(t));
+    if (!res.ok) return;
+    const data = await res.arrayBuffer(); if (job !== VU.job) return;
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;   // hors ligne : ne touche pas à la sortie audio
+    const oc = new OAC(1, 1, 22050);
+    const ab = await new Promise((ok, ko) => { const p = oc.decodeAudioData(data, ok, ko); if (p && p.then) p.then(ok, ko); });
+    if (job !== VU.job) return;
+    const r = await computeLevels(ab, job);
+    if (r && job === VU.job){ VU.frames = r.frames; VU.nf = r.nf; }
+  }catch(e){ console.warn("Vumètre : analyse impossible", e); }
+}
 
-// Répartit le spectre en n bandes (échelle logarithmique, comme l'oreille) → valeurs 0..1
+// Niveaux actuels (0..1) regroupés en n barres
 function vuBands(n){
   const out = new Array(n).fill(0);
   if (DEMO){
@@ -987,13 +1030,13 @@ function vuBands(n){
     }
     return out;
   }
-  if (!VU.an || audio.paused) return out;
-  VU.an.getByteFrequencyData(VU.data);
-  const max = VU.data.length * 0.72, lo = 1.5;
+  const t = cur();
+  if (!VU.frames || !t || VU.trackId !== t.id || audio.paused) return out;
+  const f = Math.min(VU.nf - 1, Math.floor(audio.currentTime * VU.FPS)), NB = VU.NB, base = f * NB;
   for (let i = 0; i < n; i++){
-    const a = Math.floor(lo * Math.pow(max / lo, i / n)), b = Math.max(a + 1, Math.floor(lo * Math.pow(max / lo, (i + 1) / n)));
-    let m = 0; for (let k = a; k < b; k++) m = Math.max(m, VU.data[k]);
-    out[i] = Math.pow(m / 255, 1.35);                  // un peu de contraste
+    const a = Math.floor(i * NB / n), b = Math.max(a + 1, Math.floor((i + 1) * NB / n));
+    let m = 0; for (let k = a; k < b; k++) m = Math.max(m, VU.frames[base + k]);
+    out[i] = m / 255;
   }
   return out;
 }
