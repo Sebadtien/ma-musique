@@ -94,7 +94,9 @@
   #pInfo{display:flex;gap:12px;align-items:center;min-width:0;text-align:left}
   #pInfo .cover{width:54px;height:54px;border-radius:8px}
   #pInfo .cover span{font-size:16px}
-  #pInfo .meta{min-width:0}
+  #pInfo .meta{min-width:0;flex:1}
+  #vuMini{width:96px;height:38px;flex:none;margin-left:6px}
+  #vuBig{width:min(100%,52vh);height:80px;align-self:center;display:block}
   #pInfo .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #pInfo .s{font-size:14px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .ctl{display:flex;align-items:center;gap:8px;justify-content:center}
@@ -183,7 +185,7 @@
   </section>
 
   <footer id="player" class="hidden">
-    <button id="pInfo"><div class="cover" id="pCover"><span></span></div><div class="meta"><div class="t" id="pTitle"></div><div class="s" id="pSub"></div></div></button>
+    <button id="pInfo"><div class="cover" id="pCover"><span></span></div><div class="meta"><div class="t" id="pTitle"></div><div class="s" id="pSub"></div></div><canvas id="vuMini" class="vu"></canvas></button>
     <div class="ctl" data-ctl></div>
     <div class="seek" data-seek></div>
   </footer>
@@ -194,6 +196,7 @@
   <button id="nowClose" aria-label="Fermer"></button>
   <div id="nowL">
     <div class="cover" id="nowCover"><span></span></div>
+    <canvas id="vuBig" class="vu"></canvas>
     <div><div class="t" id="nowTitle"></div><div class="s" id="nowSub"></div></div>
     <div class="seek" data-seek></div>
     <div class="ctl" data-ctl></div>
@@ -842,12 +845,14 @@ function vSettings(C){
     <div class="line"><div><div>Dossier bibliothèque</div><div class="mut" style="font-size:14px">${esc(libMeta ? libMeta.rootName : "Aucun")}</div></div><button class="btn" id="chg">Changer</button></div>
     <div class="line"><div><div>Dernière indexation</div><div class="mut" style="font-size:14px">${d}${libMeta ? " · " + libMeta.count + " titres" : ""}</div></div>${libMeta ? `<button class="btn acc" id="reix">Réindexer</button>` : ""}</div>
     ${libMeta ? `<div class="line"><div><div>Tout relire</div><div class="mut" style="font-size:14px">Vide le cache des tags et des pochettes, puis réindexe (utile après avoir corrigé des tags).</div></div><button class="btn" id="full">Tout relire</button></div>` : ""}
+    <div class="line"><div><div>Vumètre</div><div class="mut" style="font-size:14px">Barres de niveau dans la barre de lecture et l'écran « En cours de lecture ». Si la musique se coupe écran verrouillé, désactive-le.</div></div><button class="btn ${VU.on ? "acc" : ""}" id="vuT">${VU.on ? "Activé" : "Désactivé"}</button></div>
     <div class="line"><div><div>Compte Microsoft</div><div class="mut" style="font-size:14px">${esc(DEMO ? "Mode démonstration" : (account && account.username) || "")}</div></div><button class="btn" id="out">Déconnexion</button></div>
     <div class="line"><div><div>Confidentialité</div><div class="mut" style="font-size:14px">Accès en lecture seule (Files.Read). Aucune donnée ne quitte l'iPad, à part vers Microsoft.</div></div></div>
   </div>`;
   $("chg").onclick = () => go({ v: "folders" }, true);
   if (libMeta) $("reix").onclick = () => runIndex({ id: libMeta.rootId, name: libMeta.rootName });
   if (libMeta) $("full").onclick = async () => { await idb.clear("tags").catch(() => {}); await idb.clear("covers").catch(() => {}); coverUrl.clear(); runIndex({ id: libMeta.rootId, name: libMeta.rootName }); };
+  $("vuT").onclick = () => { store.set("vu", !VU.on); if (!queue.length || confirm("L'app va redémarrer pour appliquer le réglage (la lecture s'arrête). Continuer ?")) location.reload(); else store.set("vu", VU.on); };
   $("out").onclick = () => { if (DEMO || !confirm("Se déconnecter ?")) return; audio.pause(); pca.logoutRedirect({ account, postLogoutRedirectUri: REDIRECT }); };
 }
 
@@ -890,6 +895,7 @@ function shuffleOrder(n, first){
   return [first, ...o];
 }
 function startQueue(tracks, idx, forceShuffle){
+  vuInit();
   if (forceShuffle){ shuffle = true; store.set("shuffle", true); }
   queue = tracks.slice();
   order = shuffle ? shuffleOrder(queue.length, idx) : [...queue.keys()];
@@ -926,6 +932,7 @@ function prev(){
   playCurrent();
 }
 function togglePlay(){
+  vuInit();
   if (!queue.length) return;
   if (DEMO){ demoClock.playing = !demoClock.playing; updatePlay(); return; }
   audio.paused ? audio.play() : audio.pause();
@@ -938,11 +945,97 @@ function toggleShuffle(){
 function cycleRepeat(){ repeat = repeat === "off" ? "all" : repeat === "all" ? "one" : "off"; store.set("repeat", repeat); updateModes(); }
 
 audio.addEventListener("ended", () => next(true));
-audio.addEventListener("error", () => { if (!retried && queue.length && audio.src){ retried = true; playCurrent(true); } });
+audio.addEventListener("error", () => {
+  if (!retried && queue.length && audio.src){ retried = true; playCurrent(true); return; }
+  if (VU.on && audio.crossOrigin && queue.length){        // OneDrive refuse l'analyse du son → on coupe le vumètre
+    store.set("vu", false); setErr("Le vumètre n'est pas compatible avec ce fichier : il a été désactivé. Redémarrage…");
+    setTimeout(() => location.reload(), 1800);
+  }
+});
 audio.addEventListener("play", updatePlay);
 audio.addEventListener("pause", updatePlay);
 audio.addEventListener("timeupdate", updateSeek);
 audio.addEventListener("loadedmetadata", updateSeek);
+/* ================= Vumètre =================
+   Analyse du son en direct (Web Audio). Barres segmentées vert → jaune → rouge + repère de crête. */
+const VU = { on: store.get("vu", true), ctx: null, an: null, data: null, failed: false, levels: [], peaks: [], peakHold: [] };
+if (VU.on && !DEMO) audio.crossOrigin = "anonymous";   // nécessaire pour analyser un son venant de OneDrive
+
+function vuInit(){                                     // appelé lors d'un appui (iOS exige un geste de l'utilisateur)
+  if (!VU.on || DEMO || VU.ctx || VU.failed) return;
+  try{
+    const AC = window.AudioContext || window.webkitAudioContext;
+    VU.ctx = new AC();
+    const src = VU.ctx.createMediaElementSource(audio);
+    VU.an = VU.ctx.createAnalyser(); VU.an.fftSize = 512; VU.an.smoothingTimeConstant = 0.6;
+    src.connect(VU.an); VU.an.connect(VU.ctx.destination);
+    VU.data = new Uint8Array(VU.an.frequencyBinCount);
+  }catch(e){ console.warn("Vumètre indisponible", e); VU.failed = true; }
+}
+function vuResume(){ if (VU.ctx && VU.ctx.state !== "running") VU.ctx.resume().catch(() => {}); }
+audio.addEventListener("play", vuResume);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) vuResume(); });
+
+// Répartit le spectre en n bandes (échelle logarithmique, comme l'oreille) → valeurs 0..1
+function vuBands(n){
+  const out = new Array(n).fill(0);
+  if (DEMO){
+    const t = performance.now() / 1000, on = demoClock.playing;
+    for (let i = 0; i < n; i++){
+      const base = 1.05 - 0.55 * i / n, wob = 0.5 + 0.5 * Math.sin(t * (2.1 + i * 0.37) + i * 1.7) * Math.sin(t * 0.9 + i);
+      out[i] = on ? Math.max(0, Math.min(1, base * (0.45 + 0.55 * wob) + (Math.random() - 0.5) * 0.12)) : 0;
+    }
+    return out;
+  }
+  if (!VU.an || audio.paused) return out;
+  VU.an.getByteFrequencyData(VU.data);
+  const max = VU.data.length * 0.72, lo = 1.5;
+  for (let i = 0; i < n; i++){
+    const a = Math.floor(lo * Math.pow(max / lo, i / n)), b = Math.max(a + 1, Math.floor(lo * Math.pow(max / lo, (i + 1) / n)));
+    let m = 0; for (let k = a; k < b; k++) m = Math.max(m, VU.data[k]);
+    out[i] = Math.pow(m / 255, 1.35);                  // un peu de contraste
+  }
+  return out;
+}
+
+function vuDraw(cv, n, segs){
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (!W || !H) return;
+  if (cv.width !== Math.round(W * dpr)){ cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  const key = cv.id;
+  const lv = VU.levels[key] || (VU.levels[key] = new Array(n).fill(0));
+  const pk = VU.peaks[key] || (VU.peaks[key] = new Array(n).fill(0));
+  const ph = VU.peakHold[key] || (VU.peakHold[key] = new Array(n).fill(0));
+  const v = vuBands(n);
+  const gap = Math.max(1, W / n * 0.22), bw = (W - gap * (n - 1)) / n;
+  const sgap = Math.max(1, H / segs * 0.25), sh = (H - sgap * (segs - 1)) / segs;
+  for (let i = 0; i < n; i++){
+    lv[i] = v[i] > lv[i] ? v[i] : Math.max(v[i], lv[i] - 0.035);          // montée immédiate, descente douce
+    if (lv[i] >= pk[i]){ pk[i] = lv[i]; ph[i] = 18; } else if (ph[i] > 0) ph[i]--; else pk[i] = Math.max(0, pk[i] - 0.012);
+    const lit = Math.round(lv[i] * segs), x = i * (bw + gap);
+    for (let s = 0; s < segs; s++){
+      const y = H - (s + 1) * sh - s * sgap, f = (s + 0.5) / segs;
+      const col = f < 0.6 ? [46, 204, 113] : f < 0.85 ? [241, 196, 15] : [231, 76, 60];   // vert / jaune / rouge
+      g.fillStyle = s < lit ? `rgb(${col})` : `rgba(${col},0.12)`;
+      g.fillRect(x, y, bw, sh);
+    }
+    const p = Math.min(segs - 1, Math.round(pk[i] * segs) - 1);
+    if (p >= 0 && pk[i] > 0.02){
+      const f = (p + 0.5) / segs, col = f < 0.6 ? "#7dffb0" : f < 0.85 ? "#ffe066" : "#ff8a7a";
+      g.fillStyle = col; g.fillRect(x, H - (p + 1) * sh - p * sgap, bw, Math.max(1.5, sh * 0.45));
+    }
+  }
+}
+(function vuLoop(){
+  if (VU.on && !document.hidden && !$("player").classList.contains("hidden")){
+    vuDraw($("vuMini"), 12, 8);
+    if (!$("now").classList.contains("hidden")) vuDraw($("vuBig"), 32, 14);
+  }
+  requestAnimationFrame(vuLoop);
+})();
+if (!VU.on) document.querySelectorAll(".vu").forEach(c => c.classList.add("hidden"));
+
 if (DEMO) setInterval(() => { if (demoClock.playing && demoClock.t < demoClock.d){ demoClock.t++; updateSeek(); } }, 1000);
 
 function updateSeek(){
